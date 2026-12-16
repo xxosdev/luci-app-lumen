@@ -26,6 +26,13 @@ var callDdnsSync = rpc.declare({
 	expect: { '': {} }
 });
 
+var callProbeIp = rpc.declare({
+	object: 'luci.lumen',
+	method: 'probe_ip',
+	params: [ 'family', 'source', 'value', 'match' ],
+	expect: { '': {} }
+});
+
 var callAcmeIssue = rpc.declare({
 	object: 'luci.lumen',
 	method: 'acme_issue',
@@ -534,6 +541,8 @@ function statusSignature(st) {
 		return JSON.stringify({
 			e: st.enabled, r: st.running, i: st.on_demand_idle, p: st.pid,
 			ra: st.rss_anon_kb, rk: st.rss_kb, v4: st.wan_ipv4, v6: st.public_ipv6,
+			v4a: st.wan_ipv4_all, v6a: st.public_ipv6_all,
+			v4e: st.wan_ipv4_error, v6e: st.public_ipv6_error,
 			p64: st.ipv6_prefix64, lc: st.lan_cidr, nf: st.nft_active,
 			pf: st.portfwd_total, pn: st.portfwd_nft, pr: st.portfwd_relay,
 			px: st.proxy_total, dd: st.ddns_total, ct: st.cert_total,
@@ -542,6 +551,80 @@ function statusSignature(st) {
 	} catch (e) {
 		return '';
 	}
+}
+
+function showIpListModal(title, list, selected, error, hint) {
+	var rows = [];
+	if (error) {
+		rows.push(E('div', { 'class': 'alert-message warning', 'style': 'margin-bottom:8px;word-break:break-all;' },
+			_('提示：') + error));
+	}
+	if (list && list.length) {
+		list.forEach(function(ip, idx) {
+			var isSel = (ip === selected);
+			rows.push(E('div', { 'style': 'display:flex;align-items:center;gap:8px;padding:4px 0;flex-wrap:wrap;' }, [
+				makeBadge(isSel ? 'ok' : 'info', '@' + (idx + 1)),
+				E('var', { 'style': 'font-family:monospace;word-break:break-all;flex:1;min-width:200px;' }, ip),
+				isSel ? makeBadge('ok', _('当前显示')) : null,
+				E('button', {
+					'type': 'button',
+					'class': 'btn cbi-button cbi-button-neutral',
+					'style': 'padding:1px 8px;font-size:12px;',
+					'click': function() { copyTextWithToast(ip, ip); }
+				}, _('复制'))
+			]));
+		});
+	} else if (!error) {
+		rows.push(E('p', {}, _('未检测到可用地址。')));
+	}
+	if (hint) {
+		rows.push(E('p', { 'style': 'font-size:12px;color:var(--text-color-medium,#6b7280);margin-top:8px;line-height:1.6;' }, hint));
+	}
+	ui.showModal(title, [
+		E('div', { 'style': 'max-height:50vh;overflow:auto;' }, rows),
+		E('div', { 'class': 'button-row' }, [
+			E('button', {
+				'type': 'button',
+				'class': 'btn cbi-button cbi-button-neutral',
+				'click': function() { ui.hideModal(); }
+			}, _('关闭'))
+		])
+	], 'cbi-modal');
+}
+
+function makeStatusIpBadge(label, selected, list, error, tone, matchOptName) {
+	var hint = _('可在 服务与维护 → 全局参数 中配置“') + matchOptName + _('”（支持 @1/@2 或正则表达式，留空默认第一个）。');
+	var clickFn;
+	if (selected) {
+		clickFn = function() {
+			if ((list && list.length > 1) || error)
+				showIpListModal(label + _(' 地址') + (list.length > 1 ? ('（' + list.length + '）') : ''), list, selected, error, hint);
+			else
+				copyTextWithToast(selected, label);
+		};
+		var style = 'display:inline-flex;align-items:center;padding:1px 8px;border-radius:4px;font-size:12px;font-weight:500;line-height:1.5;cursor:pointer;font-family:monospace;' +
+			((tone === 'ok')
+				? 'background:rgba(var(--success-color-high-rgb,0,172,89),0.14);color:var(--success-color-high,#00ac59);border:1px solid rgba(var(--success-color-high-rgb,0,172,89),0.32);'
+				: 'background:var(--background-color-low,#f3f4f6);color:var(--primary-color-high,#1976d2);border:1px solid var(--border-color-medium,#d1d5db);');
+		var tip = ((list && list.length > 1)
+			? (_('共 ') + list.length + _(' 个地址，点击展开全部'))
+			: ((error ? (error + ' · ') : '') + _('点击复制 ') + label));
+		return makeBadge(tone, label + ': ' + selected, {
+			'title': tip,
+			'style': style,
+			'click': clickFn
+		});
+	}
+	if (error && list && list.length) {
+		return makeBadge('bad', label + _(' 匹配失败'), {
+			'title': error,
+			'click': function() { showIpListModal(label + _(' 地址'), list, selected, error, hint); }
+		});
+	}
+	return makeBadge('warn', _('无公网 ') + label, {
+		'title': (error || (_('未检测到 ') + label + _(' 地址'))) + _('，点击查看'),
+		'click': function() { showIpListModal(label + _(' 地址'), list, selected, error, hint); }
+	});
 }
 
 function renderStatusBar(st, actionButtons) {
@@ -562,20 +645,19 @@ function renderStatusBar(st, actionButtons) {
 		stateBadge = makeBadge('warn', _('待应用生效'));
 	}
 
-	var v6Node = st.public_ipv6
-		? makeBadge('ok', 'IPv6: ' + st.public_ipv6, {
-			'title': _('点击复制公网 IPv6 地址'),
-			'style': 'display:inline-flex;align-items:center;padding:1px 8px;border-radius:4px;font-size:12px;font-weight:500;line-height:1.5;cursor:pointer;font-family:monospace;background:rgba(var(--success-color-high-rgb,0,172,89),0.14);color:var(--success-color-high,#00ac59);border:1px solid rgba(var(--success-color-high-rgb,0,172,89),0.32);',
-			'click': function() { copyTextWithToast(st.public_ipv6, 'IPv6'); }
-		})
-		: makeBadge('warn', _('无公网 IPv6'));
+	var v6All = (Array.isArray(st.public_ipv6_all) && st.public_ipv6_all.length) ? st.public_ipv6_all
+		: (st.public_ipv6 ? [ st.public_ipv6 ] : []);
+	var v6Sel = st.public_ipv6 || v6All[0] || '';
+	var v6Err = st.public_ipv6_error || '';
+	var v6Node = makeStatusIpBadge('IPv6', v6Sel, v6All, v6Err, 'ok', _('状态栏 IPv6 匹配规则'));
 
-	var v4Node = st.wan_ipv4
-		? makeBadge('muted', 'WAN: ' + st.wan_ipv4)
-		: null;
+	var v4All = (Array.isArray(st.wan_ipv4_all) && st.wan_ipv4_all.length) ? st.wan_ipv4_all
+		: (st.wan_ipv4 ? [ st.wan_ipv4 ] : []);
+	var v4Sel = st.wan_ipv4 || v4All[0] || '';
+	var v4Err = st.wan_ipv4_error || '';
+	var v4Node = makeStatusIpBadge('IPv4', v4Sel, v4All, v4Err, 'info', _('状态栏 IPv4 匹配规则'));
 
-	var leftItems = [ stateBadge, v6Node ];
-	if (v4Node) leftItems.push(v4Node);
+	var leftItems = [ stateBadge, v6Node, v4Node ];
 
 	var bindErrs = [];
 	if (Array.isArray(stats.binds)) {
@@ -682,6 +764,7 @@ return baseclass.extend({
 	CALLBACK_TEMPLATES: CALLBACK_TEMPLATES,
 	status: callStatus,
 	action: callAction,
+	probeIp: callProbeIp,
 	ddnsSync: callDdnsSync,
 	acmeIssue: callAcmeIssue,
 	acmeIssueStart: callAcmeIssueStart,

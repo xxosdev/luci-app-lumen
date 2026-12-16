@@ -222,6 +222,16 @@ return view.extend({
 		o.datatype = 'range(15,1800)';
 		o.default = '120';
 
+		o = sg.taboption('general', form.Value, 'status_ipv6_match', _('状态栏 IPv6 匹配规则 (@序号 / 正则)'),
+			_('用于选择顶部状态栏显示的 IPv6 地址：留空默认使用第 1 个；@1、@2... 选择第 N 个候选地址；其他内容按正则表达式匹配（建议用 ^ 和 $ 锚定）。'));
+		o.optional = true;
+		o.placeholder = '@1 或 ^2408:';
+
+		o = sg.taboption('general', form.Value, 'status_ipv4_match', _('状态栏 IPv4 匹配规则 (@序号 / 正则)'),
+			_('用于选择顶部状态栏显示的 IPv4 地址：留空默认使用第 1 个；@1、@2... 选择第 N 个候选地址；其他内容按正则表达式匹配。'));
+		o.optional = true;
+		o.placeholder = '@1 或 ^203\\.';
+
 		o = sg.taboption('general', form.DynamicList, 'custom_suffix', _('多级公共后缀识别表'),
 			_('用于准确拆分多级根域名后缀（如 com.cn、eu.org、dpdns.org）。'));
 		o.placeholder = 'com.cn';

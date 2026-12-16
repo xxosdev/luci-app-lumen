@@ -134,12 +134,28 @@ function format_ipv6_groups(groups) {
 	return join(':', left) + '::' + join(':', right);
 }
 
-function detect_public_ipv6() {
-	let raw = readfile('/proc/net/if_inet6');
-	if (!raw) return { ip: '', pfx64: '', pfx48: '' };
-	let best_groups = null;
-	let best_score = -1000;
+function parse_ipv6_groups(ip) {
+	if (type(ip) !== 'string' || !ip) return null;
+	let parts = split(ip, '::');
+	if (length(parts) > 2) return null;
+	let left = (length(parts[0]) > 0) ? split(parts[0], ':') : [];
+	let right = (length(parts) === 2 && length(parts[1]) > 0) ? split(parts[1], ':') : [];
+	if (length(parts) === 1 && length(left) !== 8) return null;
+	let missing = 8 - length(left) - length(right);
+	if (missing < 0) return null;
+	let groups = [];
+	for (let g in left) push(groups, hex(g));
+	if (length(parts) === 2)
+		for (let i = 0; i < missing; i++) push(groups, 0);
+	for (let g in right) push(groups, hex(g));
+	if (length(groups) !== 8) return null;
+	return groups;
+}
 
+function collect_public_ipv6_candidates() {
+	let raw = readfile('/proc/net/if_inet6');
+	if (!raw) return [];
+	let items = [];
 	for (let line in split(raw, '\n')) {
 		let s = trim(line);
 		if (!s) continue;
@@ -150,7 +166,6 @@ function detect_public_ipv6() {
 		let dev = cols[5];
 		if (dev === 'lo' || length(hex32) !== 32) continue;
 		if (flags & 0x40) continue; // IFA_F_TENTATIVE
-
 		let b0 = hex(substr(hex32, 0, 2));
 		if ((b0 & 0xe0) !== 0x20) continue; // GUA 2000::/3 only
 
@@ -163,37 +178,47 @@ function detect_public_ipv6() {
 			score += 4;
 		if (flags & 0x01) // IFA_F_TEMPORARY
 			score -= 10;
-		if (flags & 0x20) // IFA_F_DEPRECATED
-			score -= 120;
+		let deprecated = (flags & 0x20) ? true : false; // IFA_F_DEPRECATED
+		if (deprecated) score -= 120;
 
-		if (score > best_score) {
-			best_score = score;
-			best_groups = [
-				hex(substr(hex32, 0, 4)),
-				hex(substr(hex32, 4, 4)),
-				hex(substr(hex32, 8, 4)),
-				hex(substr(hex32, 12, 4)),
-				hex(substr(hex32, 16, 4)),
-				hex(substr(hex32, 20, 4)),
-				hex(substr(hex32, 24, 4)),
-				hex(substr(hex32, 28, 4))
-			];
-		}
+		let groups = [
+			hex(substr(hex32, 0, 4)), hex(substr(hex32, 4, 4)),
+			hex(substr(hex32, 8, 4)), hex(substr(hex32, 12, 4)),
+			hex(substr(hex32, 16, 4)), hex(substr(hex32, 20, 4)),
+			hex(substr(hex32, 24, 4)), hex(substr(hex32, 28, 4))
+		];
+		push(items, { ip: format_ipv6_groups(groups), hex32: hex32, score: score, deprecated: deprecated });
 	}
-
-	if (!best_groups) return { ip: '', pfx64: '', pfx48: '' };
-	let ip = format_ipv6_groups(best_groups);
-	let g64 = [best_groups[0], best_groups[1], best_groups[2], best_groups[3], 0, 0, 0, 0];
-	let g48 = [best_groups[0], best_groups[1], best_groups[2], 0, 0, 0, 0, 0];
-	return {
-		ip: ip,
-		pfx64: format_ipv6_groups(g64) + '/64',
-		pfx48: format_ipv6_groups(g48) + '/48'
-	};
+	let has_active = false;
+	for (let it in items) {
+		if (!it.deprecated) { has_active = true; break; }
+	}
+	let filtered = [];
+	for (let it in items) {
+		if (has_active && it.deprecated) continue;
+		let dup = false;
+		for (let x in filtered) {
+			if (x.ip === it.ip) { dup = true; break; }
+		}
+		if (!dup) push(filtered, it);
+	}
+	sort(filtered, (a, b) => {
+		if (a.score !== b.score) return b.score - a.score;
+		for (let off = 0; off < 32; off += 8) {
+			let av = hex(substr(a.hex32, off, 8));
+			let bv = hex(substr(b.hex32, off, 8));
+			if (av !== bv) return av - bv;
+		}
+		return 0;
+	});
+	let out = [];
+	for (let it in filtered) push(out, it.ip);
+	return out;
 }
 
-function detect_wan_ipv4() {
-	let fallback = '';
+function collect_wan_ipv4_candidates() {
+	let items = [];
+	let seen = {};
 	try {
 		let ubus_conn = connect();
 		if (ubus_conn) {
@@ -207,13 +232,20 @@ function detect_wan_ipv4() {
 					let b0 = (u >> 24) & 255;
 					let b1 = (u >> 16) & 255;
 					if (b0 === 127 || (b0 === 169 && b1 === 254)) continue;
-					if (is_public_v4_u32(u)) return addr;
-					if (!fallback) fallback = addr;
+					if (seen[addr]) continue;
+					seen[addr] = true;
+					push(items, { ip: addr, u: u, score: is_public_v4_u32(u) ? 100 : 10 });
 				}
 			}
 		}
 	} catch (e) {}
-	return fallback;
+	sort(items, (a, b) => {
+		if (a.score !== b.score) return b.score - a.score;
+		return a.u - b.u;
+	});
+	let out = [];
+	for (let it in items) push(out, it.ip);
+	return out;
 }
 
 function detect_lan_cidr(uc) {
@@ -470,8 +502,47 @@ const methods = {
 				}
 			}
 
-			let wan4 = detect_wan_ipv4();
-			let v6 = detect_public_ipv6();
+			let v4_match = safe_trim(uc.get('lumen', 'config', 'status_ipv4_match') || '');
+			let v6_match = safe_trim(uc.get('lumen', 'config', 'status_ipv6_match') || '');
+			let wan4_cands = collect_wan_ipv4_candidates();
+			let v6_cands = collect_public_ipv6_candidates();
+			let wan4 = '', wan4_all = wan4_cands, wan4_err = '';
+			let v6_ip = '', v6_all = v6_cands, v6_err = '';
+			let pfx64 = '', pfx48 = '';
+
+			if (v4_match) {
+				let v4_res = run_ctl_json(LUMEND + ' probe-ip 4 iface wan ' + shell_quote(v4_match) + ' 2>/dev/null');
+				if (type(v4_res) === 'object') {
+					if (type(v4_res.candidates) === 'array') wan4_all = v4_res.candidates;
+					wan4 = (type(v4_res.selected) === 'string') ? v4_res.selected : '';
+					wan4_err = (type(v4_res.error) === 'string') ? v4_res.error : '';
+				} else {
+					wan4_err = 'probe failed';
+				}
+			} else {
+				wan4 = length(wan4_cands) ? wan4_cands[0] : '';
+			}
+
+			if (v6_match) {
+				let v6_res = run_ctl_json(LUMEND + ' probe-ip 6 iface auto ' + shell_quote(v6_match) + ' 2>/dev/null');
+				if (type(v6_res) === 'object') {
+					if (type(v6_res.candidates) === 'array') v6_all = v6_res.candidates;
+					v6_ip = (type(v6_res.selected) === 'string') ? v6_res.selected : '';
+					v6_err = (type(v6_res.error) === 'string') ? v6_res.error : '';
+				} else {
+					v6_err = 'probe failed';
+				}
+			} else {
+				v6_ip = length(v6_cands) ? v6_cands[0] : '';
+			}
+
+			if (v6_ip) {
+				let g = parse_ipv6_groups(v6_ip);
+				if (g) {
+					pfx64 = format_ipv6_groups([ g[0], g[1], g[2], g[3], 0, 0, 0, 0 ]) + '/64';
+					pfx48 = format_ipv6_groups([ g[0], g[1], g[2], 0, 0, 0, 0, 0 ]) + '/48';
+				}
+			}
 			let lan_cidr = detect_lan_cidr(uc);
 
 			let st_in = stat(NFT_FW4_IN);
@@ -500,9 +571,13 @@ const methods = {
 				rss_kb: rss_kb,
 				rss_anon_kb: rss_anon_kb,
 				wan_ipv4: wan4,
-				public_ipv6: v6.ip,
-				ipv6_prefix64: v6.pfx64,
-				ipv6_prefix48: v6.pfx48,
+				wan_ipv4_all: wan4_all,
+				wan_ipv4_error: wan4_err,
+				public_ipv6: v6_ip,
+				public_ipv6_all: v6_all,
+				public_ipv6_error: v6_err,
+				ipv6_prefix64: pfx64,
+				ipv6_prefix48: pfx48,
 				lan_cidr: lan_cidr,
 				nft_active: nft_active,
 				portfwd_total: pf_total,
@@ -551,6 +626,25 @@ const methods = {
 				return { ok: true };
 			}
 			return { ok: false, error: 'unknown action' };
+		}
+	},
+
+	probe_ip: {
+		args: { family: 6, source: 'iface', value: '', match: '' },
+		call: function(request) {
+			let fam = int(request.args?.family ?? 6);
+			if (fam !== 4 && fam !== 6)
+				return { ok: false, family: fam, candidates: [], selected: '', error: 'invalid IP family' };
+			let src = safe_trim(request.args?.source || 'iface');
+			if (src !== 'iface' && src !== 'url' && src !== 'cmd') src = 'iface';
+			let val = '' + (request.args?.value ?? '');
+			let m = '' + (request.args?.match ?? '');
+			if (length(val) > 512) val = substr(val, 0, 512);
+			if (length(m) > 256) m = substr(m, 0, 256);
+			let res = run_ctl_json(LUMEND + ' probe-ip ' + fam + ' ' + shell_quote(src) + ' ' + shell_quote(val) + ' ' + shell_quote(m) + ' 2>/dev/null');
+			if (type(res) !== 'object')
+				return { ok: false, family: fam, candidates: [], selected: '', error: 'probe failed' };
+			return res;
 		}
 	},
 

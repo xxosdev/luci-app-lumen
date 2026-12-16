@@ -146,14 +146,16 @@ int lumen_cmd_ddns_sync(const char *only_id, bool force)
 			const char *sm = uci_str(ctx, s, "ipv4_source", "iface");
 			const char *sv = strcmp(sm, "url") == 0 ? uci_str(ctx, s, "ipv4_url", "") :
 			                 (strcmp(sm, "cmd") == 0 ? uci_str(ctx, s, "ipv4_cmd", "") : uci_str(ctx, s, "ipv4_iface", "wan"));
-			if (lumen_detect_ip(4, sm, sv, cur_v4, sizeof(cur_v4), rule_err, sizeof(rule_err)) != 0)
+			const char *match = uci_str(ctx, s, "ipv4_match", "");
+			if (lumen_detect_ip_ex(4, sm, sv, match, cur_v4, sizeof(cur_v4), rule_err, sizeof(rule_err)) != 0)
 				rule_ok = false;
 		}
 		if (v6_en) {
 			const char *sm = uci_str(ctx, s, "ipv6_source", "iface");
 			const char *sv = strcmp(sm, "url") == 0 ? uci_str(ctx, s, "ipv6_url", "") :
 			                 (strcmp(sm, "cmd") == 0 ? uci_str(ctx, s, "ipv6_cmd", "") : uci_str(ctx, s, "ipv6_iface", "auto"));
-			if (lumen_detect_ip(6, sm, sv, cur_v6, sizeof(cur_v6), rule_err, sizeof(rule_err)) != 0)
+			const char *match = uci_str(ctx, s, "ipv6_match", "");
+			if (lumen_detect_ip_ex(6, sm, sv, match, cur_v6, sizeof(cur_v6), rule_err, sizeof(rule_err)) != 0)
 				rule_ok = false;
 		}
 
@@ -925,6 +927,8 @@ int lumen_ctl_dispatch(const char *subcmd, int argc, char **argv)
 		bool is_cron = (argc >= 2 && strcmp(argv[1], "--cron") == 0);
 		return lumen_cmd_acme_renew_all(is_cron);
 	}
+	if (strcmp(subcmd, "probe-ip") == 0)
+		return lumen_cmd_probe_ip(argc - 1, argv + 1);
 	if (strcmp(subcmd, "save-manual-cert") == 0) {
 		if (argc < 4) {
 			puts("{\"ok\":false,\"error\":\"usage: lumend save-manual-cert <id> <cert> <key>\"}");

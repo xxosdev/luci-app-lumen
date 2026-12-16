@@ -26,6 +26,7 @@
 			"ubus": {
 				"luci.lumen": [
 					"action",
+					"probe_ip",
 					"ddns_sync",
 					"acme_issue",
 					"acme_issue_start",

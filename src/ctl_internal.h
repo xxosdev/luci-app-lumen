@@ -15,6 +15,10 @@ void lumen_split_fqdn(struct uci_package *pkg, const char *fqdn_in,
 
 int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
                     char *ip_out, size_t ip_sz, char *err_out, size_t err_sz);
+int lumen_detect_ip_ex(int family, const char *src_mode, const char *src_val,
+                       const char *match, char *ip_out, size_t ip_sz,
+                       char *err_out, size_t err_sz);
+int lumen_cmd_probe_ip(int argc, char **argv);
 
 struct json_object *lumen_load_json_file_obj(const char *path);
 int lumen_save_json_file_obj(const char *path, struct json_object *obj);

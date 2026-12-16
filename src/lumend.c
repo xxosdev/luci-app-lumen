@@ -668,7 +668,8 @@ int main(int argc, char **argv)
 	    strcmp(argv[1], "ddns-sync") == 0 ||
 	    strcmp(argv[1], "acme-issue") == 0 ||
 	    strcmp(argv[1], "acme-renew-all") == 0 ||
-	    strcmp(argv[1], "save-manual-cert") == 0))
+	    strcmp(argv[1], "save-manual-cert") == 0 ||
+	    strcmp(argv[1], "probe-ip") == 0))
 		return lumen_ctl_dispatch(argv[1], argc - 1, argv + 1);
 
 	if (argc >= 2 && (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0)) {

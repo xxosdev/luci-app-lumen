@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <regex.h>
 
 typedef struct {
 	char *data;
@@ -365,99 +366,6 @@ static bool is_gua_v6(const struct in6_addr *a6)
 	return (a6->s6_addr[0] & 0xe0) == 0x20;
 }
 
-/*
- * Parse Linux /proc/net/if_inet6 to distinguish active preferred IPv6 GUA
- * from deprecated (0x20, old PPPoE PD prefix) or tentative (0x40) addresses.
- */
-static bool detect_linux_proc_ipv6_gua(bool is_auto, const char *want_dev, char *ip_out, size_t ip_sz)
-{
-	FILE *fp = fopen("/proc/net/if_inet6", "r");
-	if (!fp)
-		return false;
-
-	char best_v6[64] = {0};
-	int best_score = -1000;
-	char line[256];
-
-	while (fgets(line, sizeof(line), fp)) {
-		char hex32[40] = {0}, devname[64] = {0};
-		unsigned int idx = 0, plen = 0, scope = 0, flags = 0;
-		if (sscanf(line, "%32s %x %x %x %x %63s", hex32, &idx, &plen, &scope, &flags, devname) != 6)
-			continue;
-		if (strcmp(devname, "lo") == 0 || strlen(hex32) != 32)
-			continue;
-		if (!is_auto && want_dev && want_dev[0] && strcmp(devname, want_dev) != 0)
-			continue;
-		if (flags & 0x40u) /* IFA_F_TENTATIVE: skip unfinished DAD */
-			continue;
-
-		struct in6_addr a6;
-		bool bad_hex = false;
-		for (int i = 0; i < 16; i++) {
-			unsigned int byte_val = 0;
-			if (sscanf(hex32 + i * 2, "%2x", &byte_val) != 1) {
-				bad_hex = true;
-				break;
-			}
-			a6.s6_addr[i] = (uint8_t)byte_val;
-		}
-		if (bad_hex || !is_gua_v6(&a6))
-			continue;
-
-		int score = 20;
-		if (strncmp(devname, "pppoe", 5) == 0 || strncmp(devname, "wan", 3) == 0)
-			score += 30;
-		else if (strcmp(devname, "br-lan") == 0)
-			score += 25;
-		if (a6.s6_addr[14] == 0 && a6.s6_addr[15] == 1)
-			score += 4;
-		if (flags & 0x01u) /* IFA_F_TEMPORARY privacy address */
-			score -= 10;
-		if (flags & 0x20u) /* IFA_F_DEPRECATED stale PD prefix */
-			score -= 120;
-
-		if (score > best_score) {
-			best_score = score;
-			inet_ntop(AF_INET6, &a6, best_v6, sizeof(best_v6));
-		}
-	}
-	fclose(fp);
-
-	if (best_v6[0]) {
-		snprintf(ip_out, ip_sz, "%s", best_v6);
-		return true;
-	}
-	return false;
-}
-
-static bool extract_first_ip(const char *raw, int family, char *out, size_t out_sz)
-{
-	if (!raw) return false;
-	char buf[512];
-	snprintf(buf, sizeof(buf), "%s", raw);
-	for (char *p = buf; *p; p++) {
-		if (*p == '\r' || *p == '\n' || *p == '"' || *p == '\'' || *p == ' ' || *p == '\t' || *p == ',')
-			*p = ' ';
-	}
-	char *save = NULL;
-	for (char *tok = strtok_r(buf, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
-		if (family == 4) {
-			struct in_addr a4;
-			if (inet_pton(AF_INET, tok, &a4) == 1) {
-				inet_ntop(AF_INET, &a4, out, (socklen_t)out_sz);
-				return true;
-			}
-		} else {
-			struct in6_addr a6;
-			if (inet_pton(AF_INET6, tok, &a6) == 1 && is_gua_v6(&a6)) {
-				inet_ntop(AF_INET6, &a6, out, (socklen_t)out_sz);
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
 static int64_t mono_ms_now(void)
 {
 	struct timespec ts;
@@ -620,10 +528,210 @@ static int run_bounded_ip_cmd(const char *cmd, int timeout_ms,
 	return 0;
 }
 
-int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
-                    char *ip_out, size_t ip_sz, char *err_out, size_t err_sz)
+/* ========================= IP candidate enumeration & selection ========================= */
+
+#define LUMEN_MAX_IP_CANDIDATES 32
+
+typedef struct {
+	char ip[64];
+	int score;
+	bool deprecated;
+	uint8_t raw[16];
+	int raw_len;
+} lumen_ip_cand_t;
+
+static void ip_cand_add(lumen_ip_cand_t *cands, int max, int *count,
+                        const void *addr, int family, int score, bool deprecated)
 {
-	ip_out[0] = '\0';
+	if (*count >= max) return;
+	char ipbuf[64] = {0};
+	if (!inet_ntop(family, addr, ipbuf, sizeof(ipbuf))) return;
+	for (int i = 0; i < *count; i++) {
+		if (strcmp(cands[i].ip, ipbuf) == 0) {
+			if (score > cands[i].score) cands[i].score = score;
+			if (!deprecated) cands[i].deprecated = false;
+			return;
+		}
+	}
+	lumen_ip_cand_t *c = &cands[*count];
+	memset(c, 0, sizeof(*c));
+	snprintf(c->ip, sizeof(c->ip), "%s", ipbuf);
+	c->score = score;
+	c->deprecated = deprecated;
+	c->raw_len = (family == AF_INET) ? 4 : 16;
+	memcpy(c->raw, addr, (size_t)c->raw_len);
+	(*count)++;
+}
+
+static int ip_cand_cmp(const void *pa, const void *pb)
+{
+	const lumen_ip_cand_t *a = (const lumen_ip_cand_t *)pa;
+	const lumen_ip_cand_t *b = (const lumen_ip_cand_t *)pb;
+	if (a->score != b->score)
+		return (b->score > a->score) ? 1 : -1;
+	int n = a->raw_len < b->raw_len ? a->raw_len : b->raw_len;
+	int c = memcmp(a->raw, b->raw, (size_t)n);
+	if (c != 0) return c;
+	if (a->raw_len != b->raw_len)
+		return a->raw_len - b->raw_len;
+	return strcmp(a->ip, b->ip);
+}
+
+static void ip_cand_sort(lumen_ip_cand_t *cands, int count)
+{
+	if (count > 1)
+		qsort(cands, (size_t)count, sizeof(cands[0]), ip_cand_cmp);
+}
+
+/* Collect all active GUA IPv6 addresses from /proc/net/if_inet6, best-scored first. */
+static int collect_proc_ipv6_gua(bool is_auto, const char *want_dev,
+                                 lumen_ip_cand_t *cands, int max)
+{
+	int count = 0;
+	FILE *fp = fopen("/proc/net/if_inet6", "r");
+	if (!fp)
+		return 0;
+
+	char line[256];
+	while (fgets(line, sizeof(line), fp)) {
+		char hex32[40] = {0}, devname[64] = {0};
+		unsigned int idx = 0, plen = 0, scope = 0, flags = 0;
+		if (sscanf(line, "%32s %x %x %x %x %63s", hex32, &idx, &plen, &scope, &flags, devname) != 6)
+			continue;
+		if (strcmp(devname, "lo") == 0 || strlen(hex32) != 32)
+			continue;
+		if (!is_auto && want_dev && want_dev[0] && strcmp(devname, want_dev) != 0)
+			continue;
+		if (flags & 0x40u) /* IFA_F_TENTATIVE: skip unfinished DAD */
+			continue;
+
+		struct in6_addr a6;
+		bool bad_hex = false;
+		for (int i = 0; i < 16; i++) {
+			unsigned int byte_val = 0;
+			if (sscanf(hex32 + i * 2, "%2x", &byte_val) != 1) {
+				bad_hex = true;
+				break;
+			}
+			a6.s6_addr[i] = (uint8_t)byte_val;
+		}
+		if (bad_hex || !is_gua_v6(&a6))
+			continue;
+
+		int score = 20;
+		if (strncmp(devname, "pppoe", 5) == 0 || strncmp(devname, "wan", 3) == 0)
+			score += 30;
+		else if (strcmp(devname, "br-lan") == 0)
+			score += 25;
+		if (a6.s6_addr[14] == 0 && a6.s6_addr[15] == 1)
+			score += 4;
+		if (flags & 0x01u) /* IFA_F_TEMPORARY privacy address */
+			score -= 10;
+		bool deprecated = (flags & 0x20u) ? true : false; /* stale PPPoE PD prefix */
+		if (deprecated)
+			score -= 120;
+
+		ip_cand_add(cands, max, &count, &a6, AF_INET6, score, deprecated);
+	}
+	fclose(fp);
+
+	bool has_active = false;
+	for (int i = 0; i < count; i++) {
+		if (!cands[i].deprecated) {
+			has_active = true;
+			break;
+		}
+	}
+	if (has_active) {
+		int w = 0;
+		for (int i = 0; i < count; i++) {
+			if (!cands[i].deprecated)
+				cands[w++] = cands[i];
+		}
+		count = w;
+	}
+	ip_cand_sort(cands, count);
+	return count;
+}
+
+/* Collect all addresses from getifaddrs for target device (or all when auto). */
+static int collect_ifaddrs_candidates(int family, bool is_auto, const char *want,
+                                      lumen_ip_cand_t *cands, int max)
+{
+	int count = 0;
+	struct ifaddrs *ifa = NULL;
+	if (getifaddrs(&ifa) != 0 || !ifa)
+		return 0;
+
+	for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+		if (!p->ifa_addr || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK))
+			continue;
+		if (!is_auto && want && want[0] && strcmp(p->ifa_name, want) != 0)
+			continue;
+		if (family == 4 && p->ifa_addr->sa_family == AF_INET) {
+			const struct sockaddr_in *s4 = (const struct sockaddr_in *)p->ifa_addr;
+			uint32_t h = ntohl(s4->sin_addr.s_addr);
+			if ((h >> 24) == 127 || (h >> 16) == ((169u << 8) | 254u))
+				continue;
+			int score = is_public_v4(&s4->sin_addr) ? 100 : 10;
+			ip_cand_add(cands, max, &count, &s4->sin_addr, AF_INET, score, false);
+		} else if (family == 6 && p->ifa_addr->sa_family == AF_INET6) {
+			const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)p->ifa_addr;
+			if (!is_gua_v6(&s6->sin6_addr))
+				continue;
+			int score = 10;
+			if (strncmp(p->ifa_name, "pppoe", 5) == 0 || strncmp(p->ifa_name, "wan", 3) == 0)
+				score = 30;
+			else if (strcmp(p->ifa_name, "br-lan") == 0)
+				score = 25;
+			if (s6->sin6_addr.s6_addr[14] == 0 && s6->sin6_addr.s6_addr[15] == 1)
+				score += 3;
+			ip_cand_add(cands, max, &count, &s6->sin6_addr, AF_INET6, score, false);
+		}
+	}
+	freeifaddrs(ifa);
+	ip_cand_sort(cands, count);
+	return count;
+}
+
+/* Extract all valid IPs from raw text (URL body / command output), preserving order. */
+static int extract_all_ips(const char *raw, int family,
+                           lumen_ip_cand_t *cands, int max)
+{
+	int count = 0;
+	if (!raw) return 0;
+	size_t rlen = strlen(raw);
+	if (rlen > 4095) rlen = 4095;
+	char buf[4096];
+	memcpy(buf, raw, rlen);
+	buf[rlen] = '\0';
+	for (size_t i = 0; i < rlen; i++) {
+		char c = buf[i];
+		if (c == '\r' || c == '\n' || c == '"' || c == '\'' || c == ' ' || c == '\t' ||
+		    c == ',' || c == ';' || c == '[' || c == ']' || c == '{' || c == '}' ||
+		    c == '(' || c == ')' || c == '=')
+			buf[i] = ' ';
+	}
+	char *save = NULL;
+	for (char *tok = strtok_r(buf, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+		if (family == 4) {
+			struct in_addr a4;
+			if (inet_pton(AF_INET, tok, &a4) == 1)
+				ip_cand_add(cands, max, &count, &a4, AF_INET, 0, false);
+		} else {
+			struct in6_addr a6;
+			if (inet_pton(AF_INET6, tok, &a6) == 1 && is_gua_v6(&a6))
+				ip_cand_add(cands, max, &count, &a6, AF_INET6, 0, false);
+		}
+	}
+	return count;
+}
+
+static int collect_ip_candidates(int family, const char *src_mode, const char *src_val,
+                                 lumen_ip_cand_t *cands, int max, int *out_count,
+                                 char *err_out, size_t err_sz)
+{
+	*out_count = 0;
 	if (err_out && err_sz > 0) err_out[0] = '\0';
 	const char *mode = (src_mode && src_mode[0]) ? src_mode : "iface";
 
@@ -642,22 +750,32 @@ int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
 			if (attempt == 1 && src_val && src_val[0]) break;
 			lumen_http_req_t req = { .method = "GET", .url = u, .ip_family = family, .direct_noproxy = true, .timeout_sec = 8 };
 			lumen_http_resp_t resp;
-			if (lumen_http_perform(&req, &resp) == 0 && resp.ok && extract_first_ip(resp.body, family, ip_out, ip_sz)) {
+			memset(&resp, 0, sizeof(resp));
+			int prc = lumen_http_perform(&req, &resp);
+			if (prc == 0 && resp.ok) {
+				int n = extract_all_ips(resp.body, family, cands, max);
 				lumen_http_resp_free(&resp);
-				return 0;
+				if (n > 0) {
+					*out_count = n;
+					return 0;
+				}
+			} else {
+				lumen_http_resp_free(&resp);
 			}
-			lumen_http_resp_free(&resp);
 		}
 		if (err_out) snprintf(err_out, err_sz, "failed to query IPv%d via URL", family);
 		return -1;
 	}
 
 	if (strcmp(mode, "cmd") == 0) {
-		char out[512] = {0};
+		char out[2048] = {0};
 		if (run_bounded_ip_cmd(src_val, 8000, out, sizeof(out), err_out, err_sz) != 0)
 			return -1;
-		if (extract_first_ip(out, family, ip_out, ip_sz))
+		int n = extract_all_ips(out, family, cands, max);
+		if (n > 0) {
+			*out_count = n;
 			return 0;
+		}
 		if (err_out) snprintf(err_out, err_sz, "command did not output valid IPv%d", family);
 		return -1;
 	}
@@ -666,67 +784,149 @@ int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
 	bool is_auto = (!src_val || !src_val[0] || strcmp(src_val, "auto") == 0);
 	if (!is_auto)
 		resolve_openwrt_l3_dev(src_val, target_dev, sizeof(target_dev));
-
 	const char *want = target_dev[0] ? target_dev : src_val;
-	if (family == 6 && detect_linux_proc_ipv6_gua(is_auto, want, ip_out, ip_sz))
-		return 0;
 
-	struct ifaddrs *ifa = NULL;
-	if (getifaddrs(&ifa) != 0 || !ifa) {
-		if (err_out) snprintf(err_out, err_sz, "getifaddrs failed");
-		return -1;
-	}
-
-	char fallback_v4[64] = {0};
-	char best_v6[64] = {0};
-	int best_v6_score = -1;
-
-	for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
-		if (!p->ifa_addr || !(p->ifa_flags & IFF_UP) || (p->ifa_flags & IFF_LOOPBACK))
-			continue;
-		if (!is_auto && want && strcmp(p->ifa_name, want) != 0)
-			continue;
-		if (family == 4 && p->ifa_addr->sa_family == AF_INET) {
-			const struct sockaddr_in *s4 = (const struct sockaddr_in *)p->ifa_addr;
-			uint32_t h = ntohl(s4->sin_addr.s_addr);
-			if ((h >> 24) == 127 || (h >> 16) == ((169u << 8) | 254u))
-				continue;
-			if (is_public_v4(&s4->sin_addr)) {
-				inet_ntop(AF_INET, &s4->sin_addr, ip_out, (socklen_t)ip_sz);
-				freeifaddrs(ifa);
-				return 0;
-			}
-			if (!fallback_v4[0])
-				inet_ntop(AF_INET, &s4->sin_addr, fallback_v4, sizeof(fallback_v4));
-		} else if (family == 6 && p->ifa_addr->sa_family == AF_INET6) {
-			const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)p->ifa_addr;
-			if (!is_gua_v6(&s6->sin6_addr))
-				continue;
-			int score = 10;
-			if (strncmp(p->ifa_name, "pppoe", 5) == 0 || strncmp(p->ifa_name, "wan", 3) == 0)
-				score = 30;
-			else if (strcmp(p->ifa_name, "br-lan") == 0)
-				score = 25;
-			if (s6->sin6_addr.s6_addr[14] == 0 && s6->sin6_addr.s6_addr[15] == 1)
-				score += 3;
-			if (score > best_v6_score) {
-				best_v6_score = score;
-				inet_ntop(AF_INET6, &s6->sin6_addr, best_v6, sizeof(best_v6));
-			}
-		}
-	}
-	freeifaddrs(ifa);
-
-	if (family == 4 && fallback_v4[0]) {
-		snprintf(ip_out, ip_sz, "%s", fallback_v4);
-		return 0;
-	}
-	if (family == 6 && best_v6[0]) {
-		snprintf(ip_out, ip_sz, "%s", best_v6);
+	int n = 0;
+	if (family == 6)
+		n = collect_proc_ipv6_gua(is_auto, want, cands, max);
+	if (n == 0)
+		n = collect_ifaddrs_candidates(family, is_auto, want, cands, max);
+	if (n > 0) {
+		*out_count = n;
 		return 0;
 	}
 	if (err_out) snprintf(err_out, err_sz, "no active IPv%d address on %s", family, is_auto ? "auto" : src_val);
 	return -1;
+}
+
+static int select_ip_candidate(int family, const lumen_ip_cand_t *cands, int count,
+                               const char *match, char *ip_out, size_t ip_sz,
+                               char *err_out, size_t err_sz)
+{
+	if (ip_out && ip_sz > 0) ip_out[0] = '\0';
+	if (err_out && err_sz > 0) err_out[0] = '\0';
+	if (count <= 0 || !cands) {
+		if (err_out) snprintf(err_out, err_sz, "no IPv%d candidate address", family);
+		return -1;
+	}
+	char mbuf[256] = {0};
+	snprintf(mbuf, sizeof(mbuf), "%s", match ? match : "");
+	char *ms = mbuf;
+	while (*ms && isspace((unsigned char)*ms)) ms++;
+	size_t ml = strlen(ms);
+	while (ml > 0 && isspace((unsigned char)ms[ml - 1])) ms[--ml] = '\0';
+	const char *m = ms;
+	if (!m[0]) {
+		snprintf(ip_out, ip_sz, "%s", cands[0].ip);
+		return 0;
+	}
+	if (m[0] == '@') {
+		bool all_digits = (m[1] != '\0');
+		for (const char *p = m + 1; *p; p++) {
+			if (!isdigit((unsigned char)*p)) {
+				all_digits = false;
+				break;
+			}
+		}
+		if (all_digits) {
+			long idx = strtol(m + 1, NULL, 10);
+			if (idx < 1 || idx > count) {
+				if (err_out)
+					snprintf(err_out, err_sz, "match rule %s out of range (only %d IPv%d candidate(s))",
+					         m, count, family);
+				return -1;
+			}
+			snprintf(ip_out, ip_sz, "%s", cands[idx - 1].ip);
+			return 0;
+		}
+	}
+	regex_t re;
+	int rc = regcomp(&re, m, REG_EXTENDED | REG_NOSUB);
+	if (rc != 0) {
+		char ebuf[128] = {0};
+		regerror(rc, &re, ebuf, sizeof(ebuf));
+		if (err_out) snprintf(err_out, err_sz, "invalid match regex: %s", ebuf);
+		return -1;
+	}
+	bool found = false;
+	for (int i = 0; i < count; i++) {
+		if (regexec(&re, cands[i].ip, 0, NULL, 0) == 0) {
+			snprintf(ip_out, ip_sz, "%s", cands[i].ip);
+			found = true;
+			break;
+		}
+	}
+	regfree(&re);
+	if (!found) {
+		if (err_out) snprintf(err_out, err_sz, "no IPv%d address matches regex: %s", family, m);
+		return -1;
+	}
+	return 0;
+}
+
+int lumen_detect_ip_ex(int family, const char *src_mode, const char *src_val,
+                       const char *match, char *ip_out, size_t ip_sz,
+                       char *err_out, size_t err_sz)
+{
+	if (ip_out && ip_sz > 0) ip_out[0] = '\0';
+	if (err_out && err_sz > 0) err_out[0] = '\0';
+	lumen_ip_cand_t cands[LUMEN_MAX_IP_CANDIDATES];
+	int count = 0;
+	if (collect_ip_candidates(family, src_mode, src_val, cands, LUMEN_MAX_IP_CANDIDATES,
+	                          &count, err_out, err_sz) != 0)
+		return -1;
+	return select_ip_candidate(family, cands, count, match, ip_out, ip_sz, err_out, err_sz);
+}
+
+int lumen_detect_ip(int family, const char *src_mode, const char *src_val,
+                    char *ip_out, size_t ip_sz, char *err_out, size_t err_sz)
+{
+	return lumen_detect_ip_ex(family, src_mode, src_val, NULL, ip_out, ip_sz, err_out, err_sz);
+}
+
+int lumen_cmd_probe_ip(int argc, char **argv)
+{
+	const char *fam_s = argc >= 1 ? argv[0] : "6";
+	const char *src = argc >= 2 ? argv[1] : "iface";
+	const char *val = argc >= 3 ? argv[2] : "";
+	const char *match = argc >= 4 ? argv[3] : "";
+	int family = atoi(fam_s);
+
+	struct json_object *out = json_object_new_object();
+	json_object_object_add(out, "family", json_object_new_int(family));
+	struct json_object *arr = json_object_new_array();
+	json_object_object_add(out, "candidates", arr);
+	json_object_object_add(out, "selected", json_object_new_string(""));
+	json_object_object_add(out, "error", json_object_new_string(""));
+
+	if (family != 4 && family != 6) {
+		json_object_object_add(out, "ok", json_object_new_boolean(0));
+		json_object_object_add(out, "error", json_object_new_string("invalid IP family"));
+		puts(json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN));
+		json_object_put(out);
+		return 1;
+	}
+
+	lumen_ip_cand_t cands[LUMEN_MAX_IP_CANDIDATES];
+	int count = 0;
+	char err[256] = {0};
+	int rc = collect_ip_candidates(family, src, val, cands, LUMEN_MAX_IP_CANDIDATES,
+	                               &count, err, sizeof(err));
+	for (int i = 0; i < count; i++)
+		json_object_array_add(arr, json_object_new_string(cands[i].ip));
+
+	char selected[64] = {0};
+	if (rc == 0)
+		rc = select_ip_candidate(family, cands, count, match, selected, sizeof(selected), err, sizeof(err));
+	json_object_object_add(out, "ok", json_object_new_boolean(rc == 0));
+	if (rc == 0) {
+		json_object_object_add(out, "selected", json_object_new_string(selected));
+	} else if (err[0]) {
+		json_object_object_add(out, "error", json_object_new_string(err));
+	}
+	puts(json_object_to_json_string_ext(out, JSON_C_TO_STRING_PLAIN));
+	json_object_put(out);
+	return rc == 0 ? 0 : 1;
 }
 
 static bool parse_backend_url(const char *url_in, bool *is_tls, char *host, size_t host_sz, uint16_t *port)
@@ -1543,11 +1743,20 @@ static struct json_object *collect_active_ifaces_json(void)
 	return arr;
 }
 
+static struct json_object *ip_cands_json(const lumen_ip_cand_t *cands, int count)
+{
+	struct json_object *arr = json_object_new_array();
+	for (int i = 0; i < count; i++)
+		json_object_array_add(arr, json_object_new_string(cands[i].ip));
+	return arr;
+}
+
 int lumen_cmd_status(void)
 {
 	struct json_object *root = json_object_new_object();
 	bool enabled = false;
 	int pf_total = 0, pf_nft = 0, pf_relay = 0, pxy_total = 0, ddns_total = 0, cert_total = 0;
+	char status_v6_match[256] = {0}, status_v4_match[256] = {0};
 
 	struct uci_context *ctx = uci_alloc_context();
 	struct uci_package *pkg = NULL;
@@ -1555,7 +1764,13 @@ int lumen_cmd_status(void)
 
 	if (ctx && uci_load(ctx, "lumen", &pkg) == UCI_OK && pkg) {
 		struct uci_section *ms = uci_lookup_section(ctx, pkg, "config");
-		if (ms) enabled = uci_opt_bool(ctx, ms, "enabled", false);
+		if (ms) {
+			enabled = uci_opt_bool(ctx, ms, "enabled", false);
+			snprintf(status_v6_match, sizeof(status_v6_match), "%s",
+			         uci_opt_str(ctx, ms, "status_ipv6_match", ""));
+			snprintf(status_v4_match, sizeof(status_v4_match), "%s",
+			         uci_opt_str(ctx, ms, "status_ipv4_match", ""));
+		}
 
 		struct uci_element *e;
 		uci_foreach_element(&pkg->sections, e) {
@@ -1612,8 +1827,15 @@ int lumen_cmd_status(void)
 	}
 
 	char wan4[64] = {0}, pub6[64] = {0}, pfx64[80] = {0}, pfx48[80] = {0}, lan_cidr[64] = {0}, lan_dev[64] = {0};
-	lumen_detect_ip(4, "iface", "wan", wan4, sizeof(wan4), NULL, 0);
-	lumen_detect_ip(6, "iface", "auto", pub6, sizeof(pub6), NULL, 0);
+	char v4_err[256] = {0}, v6_err[256] = {0};
+	lumen_ip_cand_t v4cands[LUMEN_MAX_IP_CANDIDATES], v6cands[LUMEN_MAX_IP_CANDIDATES];
+	int v4n = 0, v6n = 0;
+	if (collect_ip_candidates(4, "iface", "wan", v4cands, LUMEN_MAX_IP_CANDIDATES,
+	                          &v4n, v4_err, sizeof(v4_err)) == 0)
+		select_ip_candidate(4, v4cands, v4n, status_v4_match, wan4, sizeof(wan4), v4_err, sizeof(v4_err));
+	if (collect_ip_candidates(6, "iface", "auto", v6cands, LUMEN_MAX_IP_CANDIDATES,
+	                          &v6n, v6_err, sizeof(v6_err)) == 0)
+		select_ip_candidate(6, v6cands, v6n, status_v6_match, pub6, sizeof(pub6), v6_err, sizeof(v6_err));
 	compute_ipv6_prefix(pub6, 64, pfx64, sizeof(pfx64));
 	compute_ipv6_prefix(pub6, 48, pfx48, sizeof(pfx48));
 	detect_lan_subnet_v4(lan_cidr, sizeof(lan_cidr), lan_dev, sizeof(lan_dev));
@@ -1632,7 +1854,11 @@ int lumen_cmd_status(void)
 	json_object_object_add(root, "rss_kb", json_object_new_int64(rss_kb));
 	json_object_object_add(root, "rss_anon_kb", json_object_new_int64(anon_kb));
 	json_object_object_add(root, "wan_ipv4", json_object_new_string(wan4));
+	json_object_object_add(root, "wan_ipv4_all", ip_cands_json(v4cands, v4n));
+	json_object_object_add(root, "wan_ipv4_error", json_object_new_string(v4_err));
 	json_object_object_add(root, "public_ipv6", json_object_new_string(pub6));
+	json_object_object_add(root, "public_ipv6_all", ip_cands_json(v6cands, v6n));
+	json_object_object_add(root, "public_ipv6_error", json_object_new_string(v6_err));
 	json_object_object_add(root, "ipv6_prefix64", json_object_new_string(pfx64));
 	json_object_object_add(root, "ipv6_prefix48", json_object_new_string(pfx48));
 	json_object_object_add(root, "lan_cidr", json_object_new_string(lan_cidr));
