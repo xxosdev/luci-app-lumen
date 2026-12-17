@@ -181,6 +181,9 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Download all package artifacts
         uses: actions/download-artifact@v4
         with:
@@ -204,18 +207,24 @@ jobs:
 
       - name: Resolve release tag
         id: rel
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
         run: |
+          PKG_VER="$(awk -F':=' '/^PKG_VERSION:=/{gsub(/[ \t]/,"",$2); print $2; exit}' Makefile)"
+          PKG_REL="$(awk -F':=' '/^PKG_RELEASE:=/{gsub(/[ \t]/,"",$2); print $2; exit}' Makefile)"
           TAG="${{ inputs.tag }}"
-          if [ -z "$TAG" ]; then
+          if [ -z "$TAG" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
           fi
+          if [ -z "$TAG" ]; then
+            TAG="v${PKG_VER}-r${PKG_REL}"
+          fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Release tag: $TAG"
 
       - name: Upload assets to GitHub Release
-        if: (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '') && inputs.publish_target != 'third_party'
+        if: inputs.publish_target != 'third_party'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="${{ steps.rel.outputs.tag }}"
           if gh release view "$TAG" >/dev/null 2>&1; then
