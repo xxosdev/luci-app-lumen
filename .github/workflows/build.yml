@@ -1,0 +1,246 @@
+name: Build luci-app-lumen & Release Assets
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to upload assets to (optional, e.g. v1.0.0)'
+        required: false
+        default: ''
+      publish_target:
+        description: 'Release target: self (this repo) / third_party / both'
+        required: false
+        type: choice
+        default: self
+        options:
+          - self
+          - third_party
+          - both
+      third_party_repo:
+        description: 'Third-party repo (owner/repo), blank = vars.THIRD_PARTY_REPO'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Syntax check JS / JSON / shell / Python
+        run: |
+          set -e
+          while IFS= read -r f; do
+            node --check "$f"
+            echo "JS OK: $f"
+          done < <(find htdocs -name '*.js' | sort)
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          for p in [
+              'root/usr/share/luci/menu.d/luci-app-lumen.json',
+              'root/usr/share/rpcd/acl.d/luci-app-lumen.json',
+              'root/usr/share/ucitrack/luci-app-lumen.json',
+          ]:
+              json.loads(Path(p).read_text())
+              print('JSON OK:', p)
+          PY
+          for f in \
+            root/usr/libexec/lumen/lumen-ctl \
+            root/usr/libexec/lumen/fw4-include.sh \
+            root/etc/init.d/lumen \
+            root/etc/hotplug.d/iface/96-lumen \
+            root/etc/uci-defaults/99-lumen-ucitrack; do
+            sh -n "$f"
+            echo "SH OK: $f"
+          done
+          python3 -m py_compile tools/lucky2lumen.py
+          echo "PY OK: tools/lucky2lumen.py"
+
+  build:
+    needs: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86/64
+            board: x86
+            subtarget: 64
+            arch: x86_64
+            sdk: immortalwrt-sdk-25.12.2-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          - target: mediatek/filogic
+            board: mediatek
+            subtarget: filogic
+            arch: aarch64_cortex-a53
+            sdk: immortalwrt-sdk-25.12.2-mediatek-filogic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          - target: armsr/armv8
+            board: armsr
+            subtarget: armv8
+            arch: aarch64_generic
+            sdk: immortalwrt-sdk-25.12.2-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          - target: ramips/mt7621
+            board: ramips
+            subtarget: mt7621
+            arch: mipsel_24kc
+            sdk: immortalwrt-sdk-25.12.2-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+          - target: ath79/generic
+            board: ath79
+            subtarget: generic
+            arch: mips_24kc
+            sdk: immortalwrt-sdk-25.12.2-ath79-generic_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OpenWrt SDK prerequisites
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential gawk unzip file libncurses-dev rsync wget zstd
+
+      - name: Download and extract ImmortalWrt 25.12.2 SDK
+        run: |
+          set -e
+          SDK_ROOT="$RUNNER_TEMP/sdk"
+          rm -rf "$SDK_ROOT"
+          mkdir -p "$SDK_ROOT"
+          curl -fL --retry 5 --retry-delay 5 -o "$SDK_ROOT/sdk.tar.zst" \
+            "https://downloads.immortalwrt.org/releases/25.12.2/targets/${{ matrix.target }}/${{ matrix.sdk }}"
+          tar --zstd -xf "$SDK_ROOT/sdk.tar.zst" -C "$SDK_ROOT"
+          rm -f "$SDK_ROOT/sdk.tar.zst"
+          SDK_DIR="$(find "$SDK_ROOT" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+          echo "SDK_DIR=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "Using SDK: $SDK_DIR"
+
+      - name: Copy package and install feed dependencies
+        run: |
+          set -e
+          cd "$SDK_DIR"
+          cp -a "$GITHUB_WORKSPACE" package/luci-app-lumen
+          rm -rf package/luci-app-lumen/.git package/luci-app-lumen/.github
+          ./scripts/feeds update base luci
+          ./scripts/feeds install luci-base rpcd ucode libopenssl libuci libjson-c nftables-json ca-bundle
+
+      - name: Configure and build luci-app-lumen
+        run: |
+          set -e
+          cd "$SDK_DIR"
+          cat > .config <<CFG
+          CONFIG_HAVE_DOT_CONFIG=y
+          CONFIG_TARGET_${{ matrix.board }}=y
+          CONFIG_TARGET_${{ matrix.board }}_${{ matrix.subtarget }}=y
+          # CONFIG_TARGET_MULTI_PROFILE is not set
+          # CONFIG_TARGET_ALL_PROFILES is not set
+          # CONFIG_TARGET_PER_DEVICE_ROOTFS is not set
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          # CONFIG_BUILDBOT is not set
+          CONFIG_USE_APK=y
+          CONFIG_PACKAGE_luci-app-lumen=y
+          CFG
+          make package/luci-app-lumen/compile -j"$(nproc)" V=s
+
+      - name: Collect package artifact
+        run: |
+          set -e
+          cd "$SDK_DIR"
+          ARTIFACT="$(find bin -type f -name 'luci-app-lumen-*.apk' | head -n 1)"
+          if [ -z "$ARTIFACT" ]; then
+            echo "::error::luci-app-lumen .apk not found under bin/"
+            find bin -type f | grep -i lumen || true
+            exit 1
+          fi
+          PKG_VER="$(awk -F':=' '/^PKG_VERSION:=/{gsub(/[ \t]/,"",$2); print $2; exit}' "$GITHUB_WORKSPACE/Makefile")"
+          PKG_REL="$(awk -F':=' '/^PKG_RELEASE:=/{gsub(/[ \t]/,"",$2); print $2; exit}' "$GITHUB_WORKSPACE/Makefile")"
+          mkdir -p "$GITHUB_WORKSPACE/release-assets"
+          OUT="luci-app-lumen-${PKG_VER}-r${PKG_REL}-${{ matrix.arch }}.apk"
+          cp "$ARTIFACT" "$GITHUB_WORKSPACE/release-assets/$OUT"
+          echo "Built: $OUT"
+          ls -lh "$GITHUB_WORKSPACE/release-assets/$OUT"
+
+      - name: Upload per-target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumen-${{ matrix.arch }}
+          path: release-assets/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all package artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lumen-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -e
+          cd release-assets
+          ls -lh
+          sha256sum *.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: luci-app-lumen-release-assets
+          path: release-assets/*
+
+      - name: Resolve release tag
+        id: rel
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+        run: |
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Upload assets to GitHub Release
+        if: (startsWith(github.ref, 'refs/tags/v') || inputs.tag != '') && inputs.publish_target != 'third_party'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.rel.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* --title "$TAG" --generate-notes
+          fi
+
+      - name: Upload assets to third-party GitHub Release
+        if: inputs.publish_target == 'third_party' || inputs.publish_target == 'both'
+        env:
+          GH_TOKEN: ${{ secrets.THIRD_PARTY_TOKEN }}
+          TARGET_REPO: ${{ inputs.third_party_repo || vars.THIRD_PARTY_REPO }}
+        run: |
+          if [ -z "$TARGET_REPO" ]; then
+            echo "::error::third_party_repo 未填写，且仓库变量 THIRD_PARTY_REPO 未配置"
+            exit 1
+          fi
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::缺少 Secret: THIRD_PARTY_TOKEN"
+            exit 1
+          fi
+          TAG="${{ steps.rel.outputs.tag }}"
+          if [ -z "$TAG" ]; then
+            echo "::error::未解析到 Release tag（workflow_dispatch 请填写 tag）"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$TARGET_REPO" --clobber
+          else
+            gh release create "$TAG" release-assets/* --repo "$TARGET_REPO" --title "$TAG" --generate-notes
+          fi
