@@ -147,6 +147,7 @@ jobs:
           CONFIG_USE_APK=y
           CONFIG_PACKAGE_luci-app-lumen=y
           CFG
+          mkdir -p "$SDK_DIR"/staging_dir/target-*/stamp "$SDK_DIR"/staging_dir/target-*/pkginfo "$SDK_DIR"/staging_dir/hostpkg/stamp
           make package/luci-app-lumen/compile -j"$(nproc)" V=s
 
       - name: Collect package artifact

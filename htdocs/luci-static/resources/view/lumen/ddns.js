@@ -410,8 +410,9 @@ return view.extend({
 		o = s.taboption('basic', form.ListValue, 'provider', _('DNS 服务商'));
 		api.DNS_PROVIDERS.forEach(function(p) { o.value(p[0], p[1]); });
 		o.default = 'cloudflare';
+		o.rmempty = false;
 		o.textvalue = function(section_id) {
-			return api.providerLabel(uci.get('lumen', section_id, 'provider'));
+			return api.providerLabel(uci.get('lumen', section_id, 'provider') || 'cloudflare');
 		};
 
 		o = s.taboption('basic', form.DynamicList, 'domain', _('域名'),
