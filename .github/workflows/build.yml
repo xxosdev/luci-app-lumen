@@ -63,6 +63,7 @@ jobs:
           done
           python3 -m py_compile tools/lucky2lumen.py
           echo "PY OK: tools/lucky2lumen.py"
+          sh tests/ddns-job.sh
 
   build:
     needs: lint
